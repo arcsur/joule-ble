@@ -111,6 +111,8 @@ class JouleClient:
         self._latest_feed_id: int = 0
         self._latest_seq_num: int = 0
         self._feed_ready_event: asyncio.Event = asyncio.Event()
+        self._pending_cook_time_seconds: int = 0
+        self._timer_started: bool = False
 
     @property
     def latest_feed_id(self) -> int:
@@ -487,8 +489,19 @@ class JouleClient:
             self._state.heater_pwm = dp.heaterPWM
         if dp.HasField("timeRemaining"):
             self._state.time_remaining_seconds = int(dp.timeRemaining)
+            if not self._is_breville_profile and dp.timeRemaining > 0:
+                self._timer_started = True
+                self._pending_cook_time_seconds = 0
         if dp.HasField("programStep"):
-            self._state.program_step = CookState.from_proto(dp.programStep)
+            step = CookState.from_proto(dp.programStep)
+            if (
+                not self._is_breville_profile
+                and step == CookState.COOKING
+                and self._pending_cook_time_seconds > 0
+                and not self._timer_started
+            ):
+                step = CookState.WAITING_FOR_FOOD
+            self._state.program_step = step
         if dp.HasField("errorState"):
             self._state.error_state = ErrorState.from_proto(dp.errorState)
         if dp.HasField("motorFaultFlag"):
@@ -539,6 +552,20 @@ class JouleClient:
             dummy_msg = joule_pb2.StreamMessage()
             dummy_msg.dropFoodReply.result = joule_pb2.CS_SUCCESS
             self._resolve_pending_reply("dropFoodReply", dummy_msg)
+
+        if (
+            "updateProgramReply" in self._response_futures
+            and dp.HasField("timeRemaining")
+            and dp.timeRemaining > 0
+        ):
+            _LOGGER.info(
+                "Circulator reported active timeRemaining (%ds); resolving "
+                "updateProgramReply",
+                dp.timeRemaining,
+            )
+            dummy_msg = joule_pb2.StreamMessage()
+            dummy_msg.updateProgramReply.result = joule_pb2.CS_SUCCESS
+            self._resolve_pending_reply("updateProgramReply", dummy_msg)
 
         self._notify_listeners()
 
@@ -833,13 +860,9 @@ class JouleClient:
         prog.setPoint = float(target_temp_c)
         if not self._is_breville_profile:
             # ChefSteps Original Joule:
-            # Timed cooks use programType=AUTOMATIC (1) so firmware pauses at
-            # WAIT_FOR_FOOD before starting the countdown timer on DropFoodRequest.
-            if cook_time_seconds > 0:
-                prog.cookTime = int(cook_time_seconds)
-                prog.programType = joule_pb2.AUTOMATIC
-            else:
-                prog.programType = joule_pb2.MANUAL
+            # Start preheating with programType=MANUAL (0) and no cookTime;
+            # pending cook time is committed via UpdateProgramRequest on drop_food().
+            prog.programType = joule_pb2.MANUAL
 
             # Pre-flight state hygiene: ChefSteps firmware rejects StartProgramRequest
             # with CS_ERROR_INVALID_STATE (code 8) if the circulator is non-idle
@@ -878,6 +901,11 @@ class JouleClient:
                     _LOGGER.debug(
                         "Timed out waiting for initial CirculatorDataPoint; continuing"
                     )
+
+            self._pending_cook_time_seconds = (
+                int(cook_time_seconds) if cook_time_seconds > 0 else 0
+            )
+            self._timer_started = False
         else:
             if cook_time_seconds > 0:
                 prog.cookTime = int(cook_time_seconds)
@@ -920,6 +948,11 @@ class JouleClient:
                 )
                 try:
                     await self.stop_cook()
+                    if not self._is_breville_profile:
+                        self._pending_cook_time_seconds = (
+                            int(cook_time_seconds) if cook_time_seconds > 0 else 0
+                        )
+                        self._timer_started = False
                     if self._latest_seq_num:
                         req.sequenceNumber = self._latest_seq_num
                     msg.handle = random.randint(1, 2**31 - 1)
@@ -942,7 +975,11 @@ class JouleClient:
         self._state.cook_time_seconds = (
             cook_time_seconds if cook_time_seconds > 0 else None
         )
-        self._state.program_step = CookState.PRE_HEATING
+        if self._state.program_step not in (
+            CookState.WAITING_FOR_FOOD,
+            CookState.COOKING,
+        ):
+            self._state.program_step = CookState.PRE_HEATING
         self._notify_listeners()
 
     async def set_temperature(self, target_temp_c: float) -> None:
@@ -1015,6 +1052,8 @@ class JouleClient:
                     f"Stop circulator failed with code {res}", result_code=res
                 )
 
+        self._pending_cook_time_seconds = 0
+        self._timer_started = False
         self._state.program_step = CookState.IDLE
         self._state.target_temp_c = None
         self._state.cook_time_seconds = None
@@ -1058,6 +1097,40 @@ class JouleClient:
 
     async def drop_food(self) -> None:
         """Confirm food has been added and transition from waiting to active cooking."""
+        if not self._is_breville_profile and self._pending_cook_time_seconds > 0:
+            cook_time = int(self._pending_cook_time_seconds)
+            req_upd = joule_pb2.UpdateProgramRequest()
+            req_upd.cookTime = cook_time
+            if self._state.target_temp_c is not None:
+                req_upd.setPoint = float(self._state.target_temp_c)
+            req_upd.updateProgramType = joule_pb2.REGULAR
+
+            msg = joule_pb2.StreamMessage()
+            msg.handle = random.randint(1, 2**31 - 1)
+            msg.senderAddress = b""
+            msg.recipientAddress = b""
+            msg.updateProgramRequest.CopyFrom(req_upd)
+
+            reply = await self._send_message(
+                msg,
+                expected_reply="updateProgramReply",
+                timeout=DEFAULT_COMMAND_TIMEOUT,
+            )
+            if reply:
+                res = reply.updateProgramReply.result
+                if res != joule_pb2.CS_SUCCESS:
+                    raise JouleCommandError(
+                        f"Drop food timer update failed with code {res}",
+                        result_code=res,
+                    )
+
+            self._pending_cook_time_seconds = 0
+            self._timer_started = True
+            self._state.time_remaining_seconds = cook_time
+            self._state.program_step = CookState.COOKING
+            self._notify_listeners()
+            return
+
         req = joule_pb2.DropFoodRequest()
 
         msg = joule_pb2.StreamMessage()
@@ -1216,5 +1289,7 @@ class JouleClient:
         self._feed_ready_event.clear()
         self._latest_feed_id = 0
         self._latest_seq_num = 0
+        self._pending_cook_time_seconds = 0
+        self._timer_started = False
         self._cleanup_pending_futures(JouleConnectionError("Client disconnected"))
         self._notify_listeners()

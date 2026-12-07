@@ -813,15 +813,16 @@ async def test_client_start_cook_circulator_program_fields():
     assert not prog.HasField("delayedStart")
     assert not prog.HasField("holdingTemperature")
 
-    # 2. Cook with timer on ChefSteps (programType is AUTOMATIC,
-    # cookTime is populated)
+    # 2. Cook with timer on ChefSteps (firmware uses MANUAL without cookTime
+    # initially, storing _pending_cook_time_seconds until drop_food)
     await cs_client.start_cook(target_temp_c=60.0, cook_time_seconds=1800)
     assert len(captured_requests) == 2
     prog2 = captured_requests[1].circulatorProgram
     assert prog2.setPoint == 60.0
-    assert prog2.cookTime == 1800
-    assert prog2.programType == joule_pb2.AUTOMATIC
+    assert not prog2.HasField("cookTime")
+    assert prog2.programType == joule_pb2.MANUAL
     assert cs_client.state.cook_time_seconds == 1800
+    assert cs_client._pending_cook_time_seconds == 1800
     assert not prog2.HasField("delayedStart")
     assert not prog2.HasField("holdingTemperature")
     await cs_client.disconnect()
@@ -1308,5 +1309,82 @@ async def test_client_dual_resolution_drop_food():
 
     assert cs_client.state.program_step == CookState.COOKING
     assert cs_client.state.time_remaining_seconds == 120
+
+    await cs_client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_chefsteps_wait_for_food_and_drop_food_starts_timer():
+    """Test ChefSteps two-phase timed cook: preheat -> WAITING_FOR_FOOD -> timer."""
+    cs_device = BLEDevice("11:22:33:44:55:66", "ChefSteps Joule", {})
+    cs_client = JouleClient(cs_device)
+    cs_mock = create_mock_bleak_client("chefsteps")
+
+    captured_updates = []
+
+    async def fake_write(char, data, response=False):
+        msg = joule_pb2.StreamMessage()
+        try:
+            msg.ParseFromString(data)
+            if msg.HasField("startProgramRequest"):
+                reply = joule_pb2.StreamMessage()
+                reply.startProgramReply.result = joule_pb2.CS_SUCCESS
+                cs_mock.read_gatt_char.return_value = reply.SerializeToString()
+                cs_client._handle_notification(MagicMock(), bytearray([1]))
+            elif msg.HasField("updateProgramRequest"):
+                captured_updates.append(msg.updateProgramRequest)
+                reply = joule_pb2.StreamMessage()
+                reply.updateProgramReply.result = joule_pb2.CS_SUCCESS
+                cs_mock.read_gatt_char.return_value = reply.SerializeToString()
+                cs_client._handle_notification(MagicMock(), bytearray([1]))
+        except Exception:
+            pass
+
+    cs_mock.write_gatt_char.side_effect = fake_write
+
+    with patch(
+        "joule_ble.client.establish_connection",
+        AsyncMock(return_value=cs_mock),
+    ):
+        await cs_client.connect(auto_start_feed=False)
+
+    cs_client._feed_ready_event.set()
+    await cs_client.start_cook(target_temp_c=56.0, cook_time_seconds=120)
+    assert cs_client.state.program_step == CookState.PRE_HEATING
+    assert cs_client._pending_cook_time_seconds == 120
+
+    # Preheating datapoint stays PRE_HEATING
+    dp1 = joule_pb2.StreamMessage()
+    dp1.circulatorDataPoint.programStep = joule_pb2.PRE_HEAT
+    dp1.circulatorDataPoint.bathTemp = 54.0
+    cs_client._process_stream_message(dp1)
+    assert cs_client.state.program_step == CookState.PRE_HEATING
+
+    # Reaching target temp emits COOK -> mapped to WAITING_FOR_FOOD
+    dp2 = joule_pb2.StreamMessage()
+    dp2.circulatorDataPoint.programStep = joule_pb2.COOK
+    dp2.circulatorDataPoint.bathTemp = 56.0
+    dp2.circulatorDataPoint.timeRemaining = 0
+    cs_client._process_stream_message(dp2)
+    assert cs_client.state.program_step == CookState.WAITING_FOR_FOOD
+
+    # drop_food sends UpdateProgramRequest with cookTime=120
+    await cs_client.drop_food()
+    assert len(captured_updates) == 1
+    assert captured_updates[0].cookTime == 120
+    assert captured_updates[0].setPoint == 56.0
+    assert captured_updates[0].updateProgramType == joule_pb2.REGULAR
+    assert cs_client.state.program_step == CookState.COOKING
+    assert cs_client.state.time_remaining_seconds == 120
+    assert cs_client._timer_started is True
+
+    # Subsequent COOK datapoint with active timeRemaining stays COOKING
+    dp3 = joule_pb2.StreamMessage()
+    dp3.circulatorDataPoint.programStep = joule_pb2.COOK
+    dp3.circulatorDataPoint.bathTemp = 56.0
+    dp3.circulatorDataPoint.timeRemaining = 119
+    cs_client._process_stream_message(dp3)
+    assert cs_client.state.program_step == CookState.COOKING
+    assert cs_client.state.time_remaining_seconds == 119
 
     await cs_client.disconnect()
