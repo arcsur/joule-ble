@@ -814,12 +814,12 @@ async def test_client_start_cook_circulator_program_fields():
     assert not prog.HasField("holdingTemperature")
 
     # 2. Cook with timer on ChefSteps (firmware requires MANUAL,
-    # cookTime omitted in proto)
+    # cookTime is populated)
     await cs_client.start_cook(target_temp_c=60.0, cook_time_seconds=1800)
     assert len(captured_requests) == 2
     prog2 = captured_requests[1].circulatorProgram
     assert prog2.setPoint == 60.0
-    assert not prog2.HasField("cookTime")
+    assert prog2.cookTime == 1800
     assert prog2.programType == joule_pb2.MANUAL
     assert cs_client.state.cook_time_seconds == 1800
     assert not prog2.HasField("delayedStart")
@@ -1273,3 +1273,40 @@ def test_client_is_breville_profile_init():
 
     client_turbo = JouleClient(device, model=JouleModel.JOULE_TURBO)
     assert client_turbo.is_breville_profile is True
+
+
+@pytest.mark.asyncio
+async def test_client_dual_resolution_drop_food():
+    """Test drop_food resolves via CirculatorDataPoint transitioning to COOK."""
+    cs_device = BLEDevice("11:22:33:44:55:66", "ChefSteps Joule", {})
+    cs_client = JouleClient(cs_device)
+    cs_mock = create_mock_bleak_client("chefsteps")
+
+    async def fake_write(char, data, response=False):
+        msg = joule_pb2.StreamMessage()
+        try:
+            msg.ParseFromString(data)
+            if msg.HasField("dropFoodRequest"):
+                dp_msg = joule_pb2.StreamMessage()
+                dp_msg.circulatorDataPoint.programStep = joule_pb2.COOK
+                dp_msg.circulatorDataPoint.bathTemp = 56.0
+                dp_msg.circulatorDataPoint.timeRemaining = 120
+                cs_client._process_stream_message(dp_msg)
+        except Exception:
+            pass
+
+    cs_mock.write_gatt_char.side_effect = fake_write
+
+    with patch(
+        "joule_ble.client.establish_connection",
+        AsyncMock(return_value=cs_mock),
+    ):
+        await cs_client.connect(auto_start_feed=False)
+
+    cs_client._state.program_step = CookState.WAITING_FOR_FOOD
+    await cs_client.drop_food()
+
+    assert cs_client.state.program_step == CookState.COOKING
+    assert cs_client.state.time_remaining_seconds == 120
+
+    await cs_client.disconnect()

@@ -529,6 +529,17 @@ class JouleClient:
             dummy_msg.stopCirculatorReply.result = joule_pb2.CS_SUCCESS
             self._resolve_pending_reply("stopCirculatorReply", dummy_msg)
 
+        if (
+            "dropFoodReply" in self._response_futures
+            and self._state.program_step == CookState.COOKING
+        ):
+            _LOGGER.info(
+                "Circulator transitioned to cooking step; resolving dropFoodReply"
+            )
+            dummy_msg = joule_pb2.StreamMessage()
+            dummy_msg.dropFoodReply.result = joule_pb2.CS_SUCCESS
+            self._resolve_pending_reply("dropFoodReply", dummy_msg)
+
         self._notify_listeners()
 
     def _resolve_pending_reply(
@@ -822,9 +833,11 @@ class JouleClient:
         prog.setPoint = float(target_temp_c)
         if not self._is_breville_profile:
             # ChefSteps Original Joule:
-            # The firmware requires programType=MANUAL (0) and NO cookTime.
-            # Local control manages timers in software.
+            # The firmware requires programType=MANUAL (0), with optional cookTime
+            # so it pauses at WAIT_FOR_FOOD and runs the countdown timer.
             prog.programType = joule_pb2.MANUAL
+            if cook_time_seconds > 0:
+                prog.cookTime = int(cook_time_seconds)
 
             # Pre-flight state hygiene: ChefSteps firmware rejects StartProgramRequest
             # with CS_ERROR_INVALID_STATE (code 8) if the circulator is non-idle
