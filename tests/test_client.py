@@ -813,14 +813,14 @@ async def test_client_start_cook_circulator_program_fields():
     assert not prog.HasField("delayedStart")
     assert not prog.HasField("holdingTemperature")
 
-    # 2. Cook with timer on ChefSteps (firmware requires MANUAL,
+    # 2. Cook with timer on ChefSteps (programType is AUTOMATIC,
     # cookTime is populated)
     await cs_client.start_cook(target_temp_c=60.0, cook_time_seconds=1800)
     assert len(captured_requests) == 2
     prog2 = captured_requests[1].circulatorProgram
     assert prog2.setPoint == 60.0
     assert prog2.cookTime == 1800
-    assert prog2.programType == joule_pb2.MANUAL
+    assert prog2.programType == joule_pb2.AUTOMATIC
     assert cs_client.state.cook_time_seconds == 1800
     assert not prog2.HasField("delayedStart")
     assert not prog2.HasField("holdingTemperature")

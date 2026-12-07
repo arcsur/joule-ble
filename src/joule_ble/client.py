@@ -833,11 +833,13 @@ class JouleClient:
         prog.setPoint = float(target_temp_c)
         if not self._is_breville_profile:
             # ChefSteps Original Joule:
-            # The firmware requires programType=MANUAL (0), with optional cookTime
-            # so it pauses at WAIT_FOR_FOOD and runs the countdown timer.
-            prog.programType = joule_pb2.MANUAL
+            # Timed cooks use programType=AUTOMATIC (1) so firmware pauses at
+            # WAIT_FOR_FOOD before starting the countdown timer on DropFoodRequest.
             if cook_time_seconds > 0:
                 prog.cookTime = int(cook_time_seconds)
+                prog.programType = joule_pb2.AUTOMATIC
+            else:
+                prog.programType = joule_pb2.MANUAL
 
             # Pre-flight state hygiene: ChefSteps firmware rejects StartProgramRequest
             # with CS_ERROR_INVALID_STATE (code 8) if the circulator is non-idle
